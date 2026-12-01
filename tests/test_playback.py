@@ -77,3 +77,34 @@ def test_watch_rejects_clock_movement_without_new_video_frames():
     assert m.first_at is None
     assert m.feed({'video': True, 'time': 2, 'frames': 24}, 2) is None
     assert m.first_at == 2
+
+
+def test_ad_after_start_cannot_run_past_total_deadline():
+    m = playback._WatchMetrics(6, 10)
+    m.feed({'video': True, 'time': 0, 'frames': 0}, 0)
+    m.feed({'video': True, 'time': 1, 'frames': 24}, 1)
+    assert m.feed({'video': True, 'ad': True}, 31) == 'ad_timeout'
+
+
+def test_paused_player_is_not_reported_as_confirmed_start_failure():
+    m = playback._WatchMetrics(6, 10)
+    m.feed({'video': True, 'time': 0, 'paused': True, 'frames': 0}, 1)
+    assert m.feed({'video': True, 'time': 0, 'paused': True, 'frames': 0}, 10) == 'play_not_requested'
+    m.play_requested = True
+    assert m.feed({'video': True, 'time': 0, 'paused': True, 'frames': 0}, 11) == 'play_request_unconfirmed'
+    m.feed({'video': True, 'time': 0, 'paused': False, 'frames': 0}, 12)
+    assert m.feed({'video': True, 'time': 0, 'paused': True, 'frames': 0}, 13) == 'startup_timeout'
+
+
+def test_missing_player_differs_from_media_start_timeout():
+    m = playback._WatchMetrics(6, 10)
+    assert m.feed({'video': False}, 10) == 'player_not_found'
+
+
+def test_missing_video_during_playback_is_measured_as_a_stall():
+    m = playback._WatchMetrics(6, 10)
+    m.feed({'video': True, 'time': 0, 'frames': 0}, 0)
+    m.feed({'video': True, 'time': 1, 'frames': 24}, 1)
+    m.feed({'video': False}, 3)
+    assert m.feed({'video': False}, 31) == 'playback_timeout'
+    assert m.result('playback_timeout', 31, playback.DEFAULT_VIDEO_ID)['buffering_events'] == 1

@@ -34,17 +34,21 @@ DEFAULT_DURATION_S = 15
 DEFAULT_STARTUP_TIMEOUT_S = 30
 
 _WATCH_SAMPLE = r"""(() => {
-  const video = document.querySelector('video.html5-main-video') || document.querySelector('video');
   const player = document.querySelector('#movie_player');
+  const video = player ? player.querySelector('video.html5-main-video') :
+    (location.hostname === '127.0.0.1' ? document.querySelector('video') : null);
+  const quality = video && video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality() : null;
   const error = document.querySelector('.ytp-error-content-wrap, ytd-player-error-message-renderer');
   const visibleError = error && error.getBoundingClientRect().width > 0 && error.getBoundingClientRect().height > 0;
   const consent = location.hostname === 'consent.youtube.com' || location.hostname === 'consent.google.com';
   return {video: !!video, ad: !!(player && player.classList.contains('ad-showing')),
     time: video ? video.currentTime : null, paused: video ? video.paused : null,
-    ready: video ? video.readyState : null, ended: video ? video.ended : false,
+    ready: video ? video.readyState : null, network: video ? video.networkState : null,
+    ended: video ? video.ended : false,
     error: video && video.error ? video.error.code : null,
     page_error: visibleError ? error.innerText.trim().slice(0, 250) : '', consent,
-    frames: video && video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality().totalVideoFrames : null};
+    frames: quality ? quality.totalVideoFrames - quality.droppedVideoFrames : null,
+    total_frames: quality ? quality.totalVideoFrames : null, dropped_frames: quality ? quality.droppedVideoFrames : null};
 })()"""
 
 _SELF_TEST_PAGE = b"""<!doctype html><meta charset=utf-8><title>Playback self-test</title>
@@ -55,6 +59,22 @@ function draw() { ctx.fillStyle = '#236'; ctx.fillRect(0,0,320,180); ctx.fillSty
 ctx.fillRect(Math.floor(performance.now()/20)%280,70,40,40); }
 draw(); setInterval(draw,33); video.srcObject = canvas.captureStream(30); video.play();
 </script>"""
+
+_WATCH_PLAY_POINT = r"""(() => {
+  const player = document.querySelector('#movie_player');
+  const video = player?.querySelector('video.html5-main-video');
+  if (!video?.paused || player.classList.contains('ad-showing')) return null;
+  for (const selector of ['button.ytp-large-play-button', 'button.ytp-play-button']) {
+    const button = player.querySelector(selector);
+    if (!button) continue;
+    const r = button.getBoundingClientRect(), x = r.x + r.width/2, y = r.y + r.height/2;
+    if (r.width && r.height && button.contains(document.elementFromPoint(x,y))) return {x,y};
+  }
+  const r = video.getBoundingClientRect(), x = r.x + r.width/2, y = r.y + r.height/2;
+  const hit = document.elementFromPoint(x,y);
+  if (r.width && r.height && (hit === video || hit?.classList.contains('html5-video-container'))) return {x,y};
+  return null;
+})()"""
 
 
 class _WatchMetrics:
@@ -73,6 +93,8 @@ class _WatchMetrics:
         self.max_buffer_ms = 0
         self.last_sample = {}
         self.saw_ad = False
+        self.play_requested = False
+        self.saw_unpaused = False
 
     def _close_stall(self, now: float) -> None:
         if self.stall_at is not None:
@@ -83,7 +105,8 @@ class _WatchMetrics:
             self.stall_at = None
 
     def feed(self, sample: Dict[str, Any], now: float) -> Optional[str]:
-        self.last_sample = sample
+        if sample:
+            self.last_sample = sample
         if sample.get('consent'):
             return 'consent_required'
         if sample.get('page_error') or sample.get('error'):
@@ -94,13 +117,21 @@ class _WatchMetrics:
             self.last_time = None
             self.last_frames = None
             self.last_progress_at = None
-            return 'ad_timeout' if self.first_at is None and now >= self.startup_timeout else None
+            if self.first_at is None and now >= self.startup_timeout:
+                return 'ad_timeout'
+            if now >= self.startup_timeout + self.duration + 15:
+                return 'ad_timeout'
+            return None
         if sample.get('video'):
+            if sample.get('paused') is False:
+                self.saw_unpaused = True
             if self.ready_at is None:
                 self.ready_at = now
             current = sample.get('time')
             frames = sample.get('frames')
             if isinstance(current, (float, int)):
+                if self.last_time is None and self.first_at is not None and self.last_progress_at is None:
+                    self.last_progress_at = now
                 if self.last_time is not None:
                     delta = current - self.last_time
                     frames_advance = (frames is None or self.last_frames is None or frames > self.last_frames)
@@ -111,6 +142,7 @@ class _WatchMetrics:
                         self.last_progress_at = now
                         self._close_stall(now)
                     elif delta < 0 or delta > 2:
+                        self._close_stall(now)
                         self.last_progress_at = now
                     elif (self.first_at is not None and self.last_progress_at is not None
                           and now - self.last_progress_at >= 1 and self.stall_at is None):
@@ -121,7 +153,16 @@ class _WatchMetrics:
                 return 'played'
             if sample.get('ended') and self.first_at is not None:
                 return 'ended_early'
+        elif self.first_at is not None and self.last_progress_at is not None:
+            if now - self.last_progress_at >= 1 and self.stall_at is None:
+                self.stall_at = self.last_progress_at
+            self.last_time = None
+            self.last_frames = None
         if self.first_at is None and now >= self.startup_timeout:
+            if self.ready_at is None:
+                return 'player_not_found'
+            if not self.saw_unpaused and self.last_sample.get('paused') is True:
+                return 'play_request_unconfirmed' if self.play_requested else 'play_not_requested'
             return 'startup_timeout'
         if now >= self.startup_timeout + self.duration + 15:
             return 'playback_timeout'
@@ -136,8 +177,10 @@ class _WatchMetrics:
                 'playback_seconds': round(self.progress, 1), 'requested_playback_seconds': self.duration,
                 'buffering_events': self.events, 'buffering_ms': self.buffer_ms,
                 'max_buffering_ms': self.max_buffer_ms, 'player_error': sample.get('error'),
-                'ready_state': sample.get('ready'), 'paused': sample.get('paused'),
-                'decoded_frames': sample.get('frames'), 'saw_ad': self.saw_ad,
+                'ready_state': sample.get('ready'), 'network_state': sample.get('network'), 'paused': sample.get('paused'),
+                'decoded_frames': sample.get('total_frames', sample.get('frames')),
+                'presented_frames': sample.get('frames'), 'dropped_frames': sample.get('dropped_frames'),
+                'play_requested': self.play_requested, 'saw_unpaused': self.saw_unpaused, 'saw_ad': self.saw_ad,
                 'detail': sample.get('page_error', '')}
 
 
@@ -412,7 +455,6 @@ def _measure_watch(ws: _CDPWebSocket, settings: PlaybackSettings, url: str) -> D
         return dict(metrics.result('navigation_error', time.monotonic() - start, settings.video_id),
                     detail=navigation['errorText'])
     command_id = 4
-    clicked = False
     while True:
         now = time.monotonic() - start
         try:
@@ -427,13 +469,22 @@ def _measure_watch(ws: _CDPWebSocket, settings: PlaybackSettings, url: str) -> D
         verdict = metrics.feed(sample, now)
         if verdict:
             return metrics.result(verdict, now, settings.video_id)
-        if (not clicked and metrics.first_at is None and sample.get('video') and sample.get('paused')
+        if (not metrics.play_requested and metrics.first_at is None and sample.get('video') and sample.get('paused')
                 and now >= 2 and not sample.get('ad')):
-            click = ws.command(command_id, 'Runtime.evaluate', {
-                'expression': "(() => { const b=document.querySelector('button.ytp-play-button'); if(!b || !b.getBoundingClientRect().width) return false; b.click(); return true; })()",
-                'returnByValue': True, 'userGesture': True})
+            try:
+                click = ws.command(command_id, 'Runtime.evaluate', {
+                    'expression': _WATCH_PLAY_POINT, 'returnByValue': True})
+            except PlaybackError as exc:
+                if 'context' not in str(exc).lower():
+                    raise
+                click = {}
             command_id += 1
-            clicked = bool(click.get('result', {}).get('value'))
+            point = click.get('result', {}).get('value')
+            if isinstance(point, dict):
+                for event in ('mousePressed', 'mouseReleased'):
+                    ws.command(command_id, 'Input.dispatchMouseEvent', dict(point, type=event, button='left', clickCount=1))
+                    command_id += 1
+                metrics.play_requested = True
         time.sleep(.25)
 
 
