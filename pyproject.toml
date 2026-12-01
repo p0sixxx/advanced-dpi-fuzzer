@@ -16,6 +16,7 @@ dev = ["pytest>=7"]
 
 [project.scripts]
 adf = "adf.cli:main"
+adf-playback = "adf.playback:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

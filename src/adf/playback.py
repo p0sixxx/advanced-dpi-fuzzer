@@ -1,8 +1,8 @@
 """Measure actual YouTube player startup and playback in a local browser.
 
 The HTTP probes in :mod:`adf.probe` cannot determine whether a browser can start
-and sustain a video.  This module runs an isolated Chrome/Edge profile, embeds a
-public test video, and observes the YouTube IFrame Player API over Chrome DevTools.
+and sustain a video. This module opens the regular YouTube watch page in an isolated
+Chrome/Edge profile and measures the HTML5 player's progress over Chrome DevTools.
 It uses only the Python standard library.
 """
 
@@ -32,6 +32,113 @@ from typing import Any, Dict, Mapping, Optional
 DEFAULT_VIDEO_ID = "M7lc1UVf-VE"  # YouTube's public IFrame Player API demo video
 DEFAULT_DURATION_S = 15
 DEFAULT_STARTUP_TIMEOUT_S = 30
+
+_WATCH_SAMPLE = r"""(() => {
+  const video = document.querySelector('video.html5-main-video') || document.querySelector('video');
+  const player = document.querySelector('#movie_player');
+  const error = document.querySelector('.ytp-error-content-wrap, ytd-player-error-message-renderer');
+  const visibleError = error && error.getBoundingClientRect().width > 0 && error.getBoundingClientRect().height > 0;
+  const consent = location.hostname === 'consent.youtube.com' || location.hostname === 'consent.google.com';
+  return {video: !!video, ad: !!(player && player.classList.contains('ad-showing')),
+    time: video ? video.currentTime : null, paused: video ? video.paused : null,
+    ready: video ? video.readyState : null, ended: video ? video.ended : false,
+    error: video && video.error ? video.error.code : null,
+    page_error: visibleError ? error.innerText.trim().slice(0, 250) : '', consent,
+    frames: video && video.getVideoPlaybackQuality ? video.getVideoPlaybackQuality().totalVideoFrames : null};
+})()"""
+
+_SELF_TEST_PAGE = b"""<!doctype html><meta charset=utf-8><title>Playback self-test</title>
+<canvas width=320 height=180></canvas><video autoplay muted playsinline></video><script>
+const canvas = document.querySelector('canvas'), video = document.querySelector('video');
+const ctx = canvas.getContext('2d');
+function draw() { ctx.fillStyle = '#236'; ctx.fillRect(0,0,320,180); ctx.fillStyle = '#fff';
+ctx.fillRect(Math.floor(performance.now()/20)%280,70,40,40); }
+draw(); setInterval(draw,33); video.srcObject = canvas.captureStream(30); video.play();
+</script>"""
+
+
+class _WatchMetrics:
+    def __init__(self, duration: int, startup_timeout: int):
+        self.duration = duration
+        self.startup_timeout = startup_timeout
+        self.ready_at = None
+        self.first_at = None
+        self.last_time = None
+        self.last_frames = None
+        self.last_progress_at = None
+        self.progress = 0.0
+        self.stall_at = None
+        self.events = 0
+        self.buffer_ms = 0
+        self.max_buffer_ms = 0
+        self.last_sample = {}
+        self.saw_ad = False
+
+    def _close_stall(self, now: float) -> None:
+        if self.stall_at is not None:
+            ms = round((now - self.stall_at) * 1000)
+            self.events += 1
+            self.buffer_ms += ms
+            self.max_buffer_ms = max(self.max_buffer_ms, ms)
+            self.stall_at = None
+
+    def feed(self, sample: Dict[str, Any], now: float) -> Optional[str]:
+        self.last_sample = sample
+        if sample.get('consent'):
+            return 'consent_required'
+        if sample.get('page_error') or sample.get('error'):
+            return 'player_error'
+        if sample.get('ad'):
+            self.saw_ad = True
+            self._close_stall(now)
+            self.last_time = None
+            self.last_frames = None
+            self.last_progress_at = None
+            return 'ad_timeout' if self.first_at is None and now >= self.startup_timeout else None
+        if sample.get('video'):
+            if self.ready_at is None:
+                self.ready_at = now
+            current = sample.get('time')
+            frames = sample.get('frames')
+            if isinstance(current, (float, int)):
+                if self.last_time is not None:
+                    delta = current - self.last_time
+                    frames_advance = (frames is None or self.last_frames is None or frames > self.last_frames)
+                    if 0.03 < delta <= 2 and frames_advance and not sample.get('paused'):
+                        if self.first_at is None:
+                            self.first_at = now
+                        self.progress += delta
+                        self.last_progress_at = now
+                        self._close_stall(now)
+                    elif delta < 0 or delta > 2:
+                        self.last_progress_at = now
+                    elif (self.first_at is not None and self.last_progress_at is not None
+                          and now - self.last_progress_at >= 1 and self.stall_at is None):
+                        self.stall_at = self.last_progress_at
+                self.last_time = current
+                self.last_frames = frames
+            if self.progress >= self.duration:
+                return 'played'
+            if sample.get('ended') and self.first_at is not None:
+                return 'ended_early'
+        if self.first_at is None and now >= self.startup_timeout:
+            return 'startup_timeout'
+        if now >= self.startup_timeout + self.duration + 15:
+            return 'playback_timeout'
+        return None
+
+    def result(self, verdict: str, now: float, video_id: str) -> Dict[str, Any]:
+        self._close_stall(now)
+        sample = self.last_sample
+        return {'verdict': verdict, 'video_id': video_id, 'mode': 'watch',
+                'startup_ms': None if self.first_at is None else round(self.first_at * 1000),
+                'player_ready_ms': None if self.ready_at is None else round(self.ready_at * 1000),
+                'playback_seconds': round(self.progress, 1), 'requested_playback_seconds': self.duration,
+                'buffering_events': self.events, 'buffering_ms': self.buffer_ms,
+                'max_buffering_ms': self.max_buffer_ms, 'player_error': sample.get('error'),
+                'ready_state': sample.get('ready'), 'paused': sample.get('paused'),
+                'decoded_frames': sample.get('frames'), 'saw_ad': self.saw_ad,
+                'detail': sample.get('page_error', '')}
 
 
 class PlaybackError(RuntimeError):
@@ -293,19 +400,57 @@ class PlaybackSettings:
     startup_timeout_s: int = DEFAULT_STARTUP_TIMEOUT_S
     browser: Optional[str] = None
     headless: bool = False
+    mode: str = 'watch'
+
+
+def _measure_watch(ws: _CDPWebSocket, settings: PlaybackSettings, url: str) -> Dict[str, Any]:
+    metrics = _WatchMetrics(settings.duration_s, settings.startup_timeout_s)
+    ws.command(2, 'Page.enable')
+    start = time.monotonic()
+    navigation = ws.command(3, 'Page.navigate', {'url': url})
+    if navigation.get('errorText'):
+        return dict(metrics.result('navigation_error', time.monotonic() - start, settings.video_id),
+                    detail=navigation['errorText'])
+    command_id = 4
+    clicked = False
+    while True:
+        now = time.monotonic() - start
+        try:
+            response = ws.command(command_id, 'Runtime.evaluate', {'expression': _WATCH_SAMPLE, 'returnByValue': True})
+            sample = response.get('result', {}).get('value') or {}
+        except PlaybackError as exc:
+            if 'context' not in str(exc).lower():
+                raise
+            sample = {}
+        command_id += 1
+        now = time.monotonic() - start
+        verdict = metrics.feed(sample, now)
+        if verdict:
+            return metrics.result(verdict, now, settings.video_id)
+        if (not clicked and metrics.first_at is None and sample.get('video') and sample.get('paused')
+                and now >= 2 and not sample.get('ad')):
+            click = ws.command(command_id, 'Runtime.evaluate', {
+                'expression': "(() => { const b=document.querySelector('button.ytp-play-button'); if(!b || !b.getBoundingClientRect().width) return false; b.click(); return true; })()",
+                'returnByValue': True, 'userGesture': True})
+            command_id += 1
+            clicked = bool(click.get('result', {}).get('value'))
+        time.sleep(.25)
 
 
 def measure_youtube_playback(settings: PlaybackSettings = PlaybackSettings()) -> Dict[str, Any]:
-    """Play a real YouTube embed and report startup and buffering metrics."""
+    """Play a real YouTube video and report startup and buffering metrics."""
     if not (6 <= settings.duration_s <= 120):
         raise ValueError("duration_s must be between 6 and 120 seconds")
     if not (5 <= settings.startup_timeout_s <= 120):
         raise ValueError("startup_timeout_s must be between 5 and 120 seconds")
     if len(settings.video_id) != 11 or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-" for ch in settings.video_id):
         raise ValueError("video_id must be an 11-character YouTube video ID")
+    if settings.mode not in ('watch', 'embed', 'self_test'):
+        raise ValueError('invalid playback mode')
 
     browser = find_browser(settings.browser)
-    page = _player_page(settings.video_id, settings.duration_s, settings.startup_timeout_s)
+    page = (_SELF_TEST_PAGE if settings.mode == 'self_test' else
+            _player_page(settings.video_id, settings.duration_s, settings.startup_timeout_s))
 
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:  # noqa: N802
@@ -340,7 +485,8 @@ def measure_youtube_playback(settings: PlaybackSettings = PlaybackSettings()) ->
                 "--mute-audio", "--window-size=1000,700"]
         if settings.headless:
             args.append("--headless=new")
-        args.append(f"http://127.0.0.1:{server.server_port}/")
+        target_url = 'about:blank' if settings.mode != 'embed' else f"http://127.0.0.1:{server.server_port}/"
+        args.append(target_url)
         process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                    stderr=subprocess.DEVNULL)
         deadline = time.monotonic() + 20
@@ -357,7 +503,6 @@ def measure_youtube_playback(settings: PlaybackSettings = PlaybackSettings()) ->
         if port is None:
             raise PlaybackError("browser did not expose its local DevTools endpoint")
 
-        target_url = f"http://127.0.0.1:{server.server_port}/"
         ws_url = None
         deadline = time.monotonic() + 15
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -379,6 +524,14 @@ def measure_youtube_playback(settings: PlaybackSettings = PlaybackSettings()) ->
 
         devtools_ws = _CDPWebSocket(ws_url, timeout=settings.startup_timeout_s + settings.duration_s + 45)
         devtools_ws.command(1, "Runtime.enable")
+        if settings.mode != 'embed':
+            url = (f'http://127.0.0.1:{server.server_port}/' if settings.mode == 'self_test' else
+                   f'https://www.youtube.com/watch?v={settings.video_id}')
+            value = _measure_watch(devtools_ws, settings, url)
+            if settings.mode == 'self_test':
+                value.update(mode='self_test', video_id=None)
+            value.update(browser=Path(browser).name, elapsed_s=round(time.monotonic() - started, 1), real_browser=True)
+            return value
         result = {}
         for attempt in range(10):
             try:
@@ -403,6 +556,7 @@ def measure_youtube_playback(settings: PlaybackSettings = PlaybackSettings()) ->
         value["browser"] = Path(browser).name
         value["elapsed_s"] = round(time.monotonic() - started, 1)
         value["real_browser"] = True
+        value["mode"] = 'embed'
         return value
     except (OSError, urllib.error.URLError, socket.timeout, json.JSONDecodeError) as exc:
         raise PlaybackError(f"could not control browser playback: {exc}") from exc
@@ -429,10 +583,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     parser.add_argument("--startup-timeout", type=int, default=DEFAULT_STARTUP_TIMEOUT_S)
     parser.add_argument("--browser", help="path to Chrome or Edge")
     parser.add_argument("--headless", action="store_true", help="run without opening a browser window")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--embed", action="store_true", help="use the embedded player instead of the ordinary watch page")
+    modes.add_argument("--self-test", action="store_true", help="check the browser measurement using a local animated video without network access")
     args = parser.parse_args(argv)
     try:
         result = measure_youtube_playback(PlaybackSettings(args.video_id, args.duration, args.startup_timeout,
-                                                            args.browser, args.headless))
+                                                            args.browser, args.headless,
+                                                            'self_test' if args.self_test else 'embed' if args.embed else 'watch'))
     except (PlaybackError, ValueError) as exc:
         print(f"Playback test could not run: {exc}", file=sys.stderr)
         return 2

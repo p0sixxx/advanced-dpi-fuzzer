@@ -37,3 +37,43 @@ def test_cli_reports_browser_result(monkeypatch, capsys, verdict, code):
     monkeypatch.setattr(playback, 'measure_youtube_playback', measure)
     assert playback.main(['--duration', '10']) == code
     assert json.loads(capsys.readouterr().out)['verdict'] == verdict
+
+
+def test_watch_starts_only_after_media_clock_advances():
+    m = playback._WatchMetrics(6, 10)
+    assert m.feed({'video': True, 'time': 0, 'ready': 4}, 1) is None
+    assert m.feed({'video': True, 'time': 0, 'ready': 4}, 2) is None
+    assert m.feed({'video': True, 'time': 0, 'ready': 2}, 10) == 'startup_timeout'
+    result = m.result('startup_timeout', 10, playback.DEFAULT_VIDEO_ID)
+    assert result['startup_ms'] is None
+    assert result['player_ready_ms'] == 1000
+    assert result['playback_seconds'] == 0
+
+
+def test_watch_measures_played_seconds_and_stall_duration():
+    m = playback._WatchMetrics(6, 10)
+    for time_s, position in [(0, 0), (1, 1), (2, 2), (3, 2), (4, 2), (5, 3), (6, 4), (7, 5)]:
+        assert m.feed({'video': True, 'time': position}, time_s) is None
+    assert m.feed({'video': True, 'time': 6}, 8) == 'played'
+    result = m.result('played', 8, playback.DEFAULT_VIDEO_ID)
+    assert result['startup_ms'] == 1000
+    assert result['playback_seconds'] == 6
+    assert result['buffering_events'] == 1
+    assert result['buffering_ms'] == 3000
+
+
+def test_watch_excludes_ads_and_reports_consent_separately():
+    m = playback._WatchMetrics(6, 10)
+    assert m.feed({'video': True, 'ad': True, 'time': 9}, 1) is None
+    assert m.feed({'video': True, 'ad': True, 'time': 12}, 2) is None
+    assert m.progress == 0 and m.first_at is None
+    assert m.feed({'consent': True}, 3) == 'consent_required'
+
+
+def test_watch_rejects_clock_movement_without_new_video_frames():
+    m = playback._WatchMetrics(6, 10)
+    assert m.feed({'video': True, 'time': 0, 'frames': 0}, 0) is None
+    assert m.feed({'video': True, 'time': 1, 'frames': 0}, 1) is None
+    assert m.first_at is None
+    assert m.feed({'video': True, 'time': 2, 'frames': 24}, 2) is None
+    assert m.first_at == 2
