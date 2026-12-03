@@ -21,12 +21,17 @@ PID_FILE="$STATE_DIR/run.pid"
 REPORTS="$STATE_DIR/reports"
 DEFAULT_CATEGORIES="youtube,discord"
 DEFAULT_MINUTES=60
-PY_LIGHT="python3-light python3-sqlite3 python3-decimal python3-urllib"
+PY_LIGHT="python3-light python3-codecs python3-sqlite3 python3-decimal python3-urllib"
 NEED_FLASH_MB=3     # ADF, compiled bytecode, results database
-NEED_PYTHON_MB=20   # 14.4 MB of packages on OpenWrt 25.12, plus a margin
+NEED_PYTHON_MB=20   # Python packages on OpenWrt, with a margin
 LOW_MEMORY_MB=96    # search: controller 28 MB, temporary engine up to 46 MB, curl, agent's 24 MB reserve
 PC_HINT="Alternative: run ADF on a PC over SSH, the router then needs neither Python nor this space (see README)."
-PY_CHECK="import sys; assert sys.version_info >= (3, 11); import argparse, dataclasses, datetime, hashlib, ipaddress, json, pathlib, random, shlex, sqlite3, statistics, subprocess, tomllib"
+PY_CHECK='import sys
+if sys.version_info < (3, 11):
+    sys.exit("Python >= 3.11 is required")
+import argparse, dataclasses, datetime, hashlib, ipaddress, json, pathlib, random, shlex, subprocess, tomllib
+import decimal, sqlite3, statistics, urllib.parse
+import unicodedata'
 
 die() { printf 'adf-router: %s\n' "$*" >&2; exit 1; }
 
@@ -55,7 +60,7 @@ Tachyon's configuration is changed only by \`adf apply\`, after a typed confirma
 EOF
 }
 
-python_ok() { python3 -c "$PY_CHECK" >/dev/null 2>&1; }
+check_python() { python3 -c "$PY_CHECK"; }
 
 free_flash_mb() {
 	d=$PREFIX
@@ -88,19 +93,18 @@ preflight() {
 
 install_python() {
 	if command -v apk >/dev/null 2>&1; then
-		apk update >/dev/null 2>&1 || true
-		# shellcheck disable=SC2086  # the list is meant to split into package names
-		apk add $PY_LIGHT >/dev/null 2>&1 || true
-		python_ok || apk add python3 || return 1
+		set -- apk add
 	elif command -v opkg >/dev/null 2>&1; then
-		opkg update >/dev/null 2>&1 || true
-		# shellcheck disable=SC2086  # the list is meant to split into package names
-		opkg install $PY_LIGHT >/dev/null 2>&1 || true
-		python_ok || opkg install python3 || return 1
+		set -- opkg install
 	else
 		return 1
 	fi
-	python_ok
+	"$1" update >/dev/null 2>&1 || true
+	# shellcheck disable=SC2086  # the list is meant to split into package names
+	"$@" $PY_LIGHT >/dev/null 2>&1 || true
+	check_python >/dev/null 2>&1 && return 0
+	"$@" python3 || return 1
+	check_python >/dev/null 2>&1
 }
 
 is_running() {
@@ -139,13 +143,19 @@ cmd_install() {
 	fi
 	is_running && die "a search is running: stop it first (adf-router stop)"
 	command -v curl >/dev/null 2>&1 || die "curl is required"
-	if python_ok; then
+	if check_python >/dev/null 2>&1; then
 		preflight 0 "$force"
 	else
-		[ "$deps" = 1 ] || die "Python >= 3.11 with sqlite3 is required (--no-deps was given)"
+		if [ "$deps" = 0 ]; then
+			check_python
+			die "Python >= 3.11 and the required modules must already be installed (--no-deps was given)"
+		fi
 		preflight 1 "$force"
-		echo "Installing Python (once)..."
-		install_python || die "could not install Python >= 3.11: check the internet access, package feeds and firmware version. $PC_HINT"
+		echo "Installing Python dependencies..."
+		if ! install_python; then
+			check_python
+			die "could not install Python >= 3.11 and the required modules: check internet access, package feeds and firmware version. $PC_HINT"
+		fi
 	fi
 	new="$PREFIX.new"
 	rm -rf "$new"

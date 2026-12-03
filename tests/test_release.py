@@ -27,21 +27,49 @@ def load_builder():
 class Router:
     """A directory tree standing in for the router; `python3` delegates to the test interpreter."""
 
-    def __init__(self, tmp: Path, shell: str, python_installed: bool = True):
+    def __init__(self, tmp: Path, shell: str, python_installed: bool = True, *,
+                 codecs_installed: bool = True, package_manager: str = "apk",
+                 light_packages_available: bool = True):
+        if package_manager == "opkg" and shutil.which("apk"):
+            pytest.skip("apk in PATH takes priority over the fake opkg")
         self.tmp, self.shell = tmp, shell
         self.tools = tmp / "tools"
         self.bin = tmp / "usr-bin"
         self.prefix = tmp / "opt-adf"
         self.conf = tmp / "etc-adf"
         self.home = tmp / "root"
-        self.apk_log = tmp / "apk.log"
+        self.package_log = tmp / f"{package_manager}.log"
         self.python_marker = tmp / "python-installed"
+        self.codecs_marker = tmp / "codecs-installed"
         for d in (self.tools, self.bin, self.home):
             d.mkdir()
         if python_installed:
             self.python_marker.touch()
-        self._tool("python3", f'[ -f "{self.python_marker}" ] || exit 1\nexec "{sys.executable}" "$@"\n')
-        self._tool("apk", f'echo "$*" >> "{self.apk_log}"\n[ "$1" != add ] || touch "{self.python_marker}"\n')
+        if codecs_installed:
+            self.codecs_marker.touch()
+        missing = tmp / "missing-modules"
+        missing.mkdir()
+        (missing / "unicodedata.py").write_text(
+            'raise ModuleNotFoundError("No module named \'unicodedata\'", name="unicodedata")\n'
+        )
+        self._tool("python3", f"""[ -f "{self.python_marker}" ] || exit 1
+if [ ! -f "{self.codecs_marker}" ]; then
+    export PYTHONPATH="{missing}${{PYTHONPATH:+:$PYTHONPATH}}"
+fi
+exec "{sys.executable}" "$@"
+""")
+        self.install_subcommand = {"apk": "add", "opkg": "install"}[package_manager]
+        self._tool(package_manager, f"""echo "$*" >> "{self.package_log}"
+if [ "$1" = "{self.install_subcommand}" ]; then
+    case " $* " in
+        *" python3-light "*) [ {int(light_packages_available)} = 1 ] || exit 1 ;;
+    esac
+    touch "{self.python_marker}"
+    case " $* " in
+        *" python3-codecs "*|*" python3 "*) touch "{self.codecs_marker}" ;;
+    esac
+fi
+""")
         self.env = {**os.environ, "HOME": str(self.home), "ADF_PREFIX": str(self.prefix),
                     "ADF_BIN_DIR": str(self.bin), "ADF_CONF_DIR": str(self.conf),
                     "PATH": f"{self.tools}:{self.bin}:{os.environ['PATH']}"}
@@ -106,7 +134,7 @@ def test_install_run_and_uninstall(installer, tmp_path, shell):
     r = Router(tmp_path, shell)
     done = r.sh(str(installer))
     assert done.returncode == 0, done.stderr
-    assert not r.apk_log.exists()  # Python was already there
+    assert not r.package_log.exists()  # Python and its modules were already there
     assert (r.prefix / "agent" / "adf-agent.sh").is_file() and (r.conf / "config.toml").is_file()
     assert "Advanced" in r.cmd("adf", "--help").stdout + r.cmd("adf-router", "help").stdout
 
@@ -128,18 +156,55 @@ def test_install_run_and_uninstall(installer, tmp_path, shell):
     assert (r.conf / "config.toml").exists() and (r.home / ".adf" / "reports").is_dir()
 
 
-def test_installer_installs_python(installer, tmp_path):
-    r = Router(tmp_path, "sh", python_installed=False)
+@pytest.mark.parametrize("package_manager", ["apk", "opkg"])
+def test_installer_installs_python(installer, tmp_path, package_manager):
+    r = Router(tmp_path, "sh", python_installed=False, codecs_installed=False, package_manager=package_manager)
     done = r.sh(str(installer))
     assert done.returncode == 0, done.stderr
-    assert "python3-sqlite3" in r.apk_log.read_text()
+    update, install = r.package_log.read_text().splitlines()
+    assert update == "update"
+    assert install.split()[0] == r.install_subcommand
+    assert {"python3-light", "python3-codecs", "python3-sqlite3"} <= set(install.split()[1:])
 
 
-def test_no_deps_never_calls_the_package_manager(installer, tmp_path):
-    r = Router(tmp_path, "sh", python_installed=False)
+@pytest.mark.parametrize("package_manager", ["apk", "opkg"])
+def test_installer_falls_back_to_full_python(installer, tmp_path, package_manager):
+    r = Router(tmp_path, "sh", codecs_installed=False, package_manager=package_manager,
+               light_packages_available=False)
+    done = r.sh(str(installer))
+    assert done.returncode == 0, done.stderr
+    update, install, fallback = r.package_log.read_text().splitlines()
+    assert update == "update" and "python3-codecs" in install.split()[1:]
+    assert fallback == f"{r.install_subcommand} python3"
+
+
+@pytest.mark.parametrize("package_manager", ["apk", "opkg"])
+def test_one_command_repairs_python_without_codecs(github_archive, tmp_path, package_manager):
+    r = Router(tmp_path, "sh", codecs_installed=False, package_manager=package_manager)
+    script = one_command(r, github_archive)
+    missing = r.cmd("python3", "-c", "import sqlite3, unicodedata")
+    assert missing.returncode != 0 and "No module named 'unicodedata'" in missing.stderr
+
+    done = r.sh(str(script), "--no-check")
+    assert done.returncode == 0, done.stdout + done.stderr
+    update, install = r.package_log.read_text().splitlines()
+    assert update == "update"
+    assert install.split()[0] == r.install_subcommand
+    assert "python3-codecs" in install.split()[1:]
+    assert r.cmd("adf", "--version").returncode == 0
+
+    assert r.sh(str(script), "--no-check").returncode == 0
+    assert r.package_log.read_text().splitlines() == [update, install]
+
+
+@pytest.mark.parametrize("python_installed", [False, True])
+def test_no_deps_never_calls_the_package_manager(installer, tmp_path, python_installed):
+    r = Router(tmp_path, "sh", python_installed=python_installed, codecs_installed=False)
     done = r.sh(str(installer), "--no-deps")
     assert done.returncode != 0 and "--no-deps" in done.stderr
-    assert not r.apk_log.exists() and not r.prefix.exists()
+    if python_installed:
+        assert "No module named 'unicodedata'" in done.stderr
+    assert not r.package_log.exists() and not r.prefix.exists()
 
 
 SIMULATE = ("--", "--simulate", "--max-batches", "6")
@@ -219,7 +284,7 @@ def test_not_enough_flash_stops_before_touching_anything(installer, tmp_path):
     done = r.sh(str(installer))
     assert done.returncode != 0 and "not enough flash: 10 MB free, 23 MB needed" in done.stderr
     assert "over SSH" in done.stderr
-    assert not r.apk_log.exists() and not r.prefix.exists()
+    assert not r.package_log.exists() and not r.prefix.exists()
 
 
 def test_flash_check_counts_python_only_when_it_is_missing(installer, tmp_path):
